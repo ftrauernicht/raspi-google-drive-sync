@@ -224,3 +224,10 @@ Leave the critical threshold where it is. The warning is the one that has
 to tolerate a long night; "it has not finished for two days" is a real
 fault either way, and the dead-man switch catches "it never started at
 all" long before either of them.
+
+The same list of durations sets a second threshold, and it is easy to tune
+only one of them: the healthchecks.io grace time has to cover an *entire
+run*, not the gap between two, because the `/start` signal makes it count
+from the beginning of the run. A device fed a large bulk import every few
+weeks needs a generous number there permanently -
+[`architecture.md`](architecture.md) has that side of it.

@@ -191,13 +191,23 @@ everything reporting the Unix way — `apt-listchanges`, cron, `logrotate`,
 ## Step 8 — Dead-man switch
 
 1. Create a free check at [healthchecks.io](https://healthchecks.io).
-   Suggested schedule: period 1 day, grace time 12 hours (generous, to
-   account for the timer's randomized delay).
+   Schedule: period 1 day. The grace time needs a number of your own - see
+   the note below. 12 hours is only a safe start if nothing ever drops a
+   large bulk import into the Drive folders you back up.
 2. Put the ping URL in `/etc/drive-backup/healthcheck-url` (readable only by
    root: `chmod 600`).
 3. `scripts/drive-backup.sh` already sends the `/start` signal at the
    beginning of a run and the completion ping at the end — see
    [`docs/architecture.md`](architecture.md) for why both matter.
+
+> **Take the grace time from your own run durations.** With the `/start`
+> signal, healthchecks.io expects the success ping within the grace time
+> counted from the *start* of the run - so a grace time shorter than a
+> legitimate run reports "down" while the backup is working fine. On the
+> device this project was built for, ordinary runs take about three hours,
+> but a ~69 GB photo export arriving every two months stretched one run to
+> 27 h 19 min; its grace time is 30 hours. Measure first, then set it.
+> [`docs/architecture.md`](architecture.md) has the full reasoning.
 
 ## Step 9 — The initial sync
 
