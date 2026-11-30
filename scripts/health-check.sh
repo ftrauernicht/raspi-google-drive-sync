@@ -55,6 +55,13 @@ TEMP_CRIT=${TEMP_CRIT:-80}
 UPGRADE_STAMP=${UPGRADE_STAMP:-/var/lib/apt/periodic/unattended-upgrades-stamp}
 UPGRADE_MAX_HOURS=${UPGRADE_MAX_HOURS:-48}
 REBOOT_MAX_HOURS=${REBOOT_MAX_HOURS:-48}
+# Counting pending updates is the one expensive thing this script does, and
+# the only one whose answer decides nothing. See pending_count() below for
+# what that cost us. Set COUNT_PENDING=0 on hardware where it is not worth
+# it; the check then still reports everything it actually alarms on.
+COUNT_PENDING=${COUNT_PENDING:-1}
+PENDING_TIMEOUT=${PENDING_TIMEOUT:-20}
+APT_SIM_CMD=${APT_SIM_CMD:-"apt-get -s -o Debug::NoLocking=1 dist-upgrade"}
 
 STATE_NAMES=(OK WARNING CRITICAL UNKNOWN)
 
@@ -268,16 +275,54 @@ check_units() {
 # status database is read directly (see broken_packages).
 DPKG_STATUS=${DPKG_STATUS:-/var/lib/dpkg/status}
 
+# Counting pending updates means asking the apt resolver to simulate a full
+# dist-upgrade. On a desktop that is about a second. On the single-core
+# ARMv6 board this project was built for it was measured at 26 s, while
+# every other check in this file finishes in well under one.
+#
+# And the number decides nothing: no threshold below compares against it.
+# It is context for whoever reads the line. Paying 26 s of the only core
+# for it every check interval is merely wasteful while the board is idle -
+# but during a nightly sync the same simulation runs long enough to exceed
+# check_by_ssh's timeout, and the monitor then reports UNKNOWN for a device
+# that is working perfectly. On one real device that came to 44 UNKNOWNs
+# and 65 notifications in 28 days: the largest single source of alert noise
+# in the whole installation, produced by a decoration that outgrew its
+# budget.
+#
+# So the count gets a deadline, and missing it is not a failure. Everything
+# this check really alarms on - an interrupted dpkg run, an automation that
+# stopped, a reboot held back - is read from files and costs nothing.
+#
+# Failing closed also fixes a quieter bug: the old one-liner piped a failed
+# apt-get into "grep -c" and reported "0 pending", which reads as "nothing
+# to do" when the truth was "could not tell".
+pending_count() {  # pending_count -> upgradable package count, or failure
+	local out
+	[ "$COUNT_PENDING" = 1 ] || return 1
+	# shellcheck disable=SC2086  # the command is a configurable hook
+	out=$(timeout "$PENDING_TIMEOUT" $APT_SIM_CMD 2>/dev/null) || return 1
+	printf '%s\n' "$out" | grep -c '^Inst ' || true
+}
+
 check_updates() {
-	local code=0 parts=() now pending stamp_age=-1 reboot_age=-1 broken
+	local code=0 parts=() now pending stamp_age=-1 reboot_age=-1 broken perf
 	now=$(date +%s)
 	broken=$(broken_packages "$DPKG_STATUS")
 	if [ -n "$broken" ]; then
 		parts+=("DPKG INTERRUPTED (${broken% }): unattended-upgrades silently does nothing - run 'dpkg --configure -a' as root")
 		code=2
 	fi
-	pending=$(apt-get -s -o Debug::NoLocking=1 dist-upgrade 2>/dev/null | grep -c '^Inst ' || true)
-	parts+=("$pending pending")
+	if pending=$(pending_count); then
+		parts+=("$pending pending")
+		perf="pending=$pending"
+	elif [ "$COUNT_PENDING" = 1 ]; then
+		parts+=("pending count unavailable: apt did not answer within ${PENDING_TIMEOUT}s - a busy board, not a fault")
+		perf="pending=U"
+	else
+		parts+=("pending count switched off")
+		perf="pending=U"
+	fi
 	if [ -e "$UPGRADE_STAMP" ]; then
 		stamp_age=$(hours_between "$(stat -c %Y "$UPGRADE_STAMP")" "$now")
 		parts+=("unattended-upgrades ran ${stamp_age} h ago")
@@ -291,7 +336,7 @@ check_updates() {
 		parts+=("reboot required for ${reboot_age} h")
 		[ "$reboot_age" -ge "$REBOOT_MAX_HOURS" ] && code=$(worst "$code" 1)
 	fi
-	finish "$code" "$(join_parts "${parts[@]}")" "pending=$pending"
+	finish "$code" "$(join_parts "${parts[@]}")" "$perf"
 }
 
 main() {

@@ -638,8 +638,8 @@ we initially assumed it did, and got a real false alarm ~14 hours into the
 actual initial sync as a result. What `/start` actually does: healthchecks.io
 expects the final "success" ping within the **configured Grace Time**,
 counted from the `/start` timestamp, not from the last successful run. With
-Grace Time set to 12h (correct for the few-minutes-long daily runs), a
-multi-day initial sync blows straight through it and triggers exactly the
+Grace Time set to 12h - which sounds generous, and is the number this guide
+used to suggest - a multi-day initial sync blows straight through it and triggers exactly the
 alarm the switch is supposed to avoid.
 
 **Practical fix during the initial sync:** raise Grace Time manually (up to
