@@ -29,6 +29,7 @@ in `/etc/drive-backup/health.env`. The most likely ones to need changing:
 | `SYNC_SUCCESS_MARKER` | `=== Sync run finished successfully ===` | you translated the log messages |
 | `SYNC_LOG` | `$POOL/logs/drive-backup.log` | your log lives elsewhere |
 | `POOL`, `MEMBER_DISKS` | `/mnt/backup`, `/mnt/disk1 /mnt/disk2` | different mount points |
+| `COUNT_PENDING` | `1` | set `0` on slow hardware: see below |
 
 ### Why `sync` reads a number first, and a sentence only as a fallback
 
@@ -89,6 +90,62 @@ generation as well, oldest first so the newest match still wins. Otherwise
 the very false alarm described above comes back by a different route — an
 empty live log plus a journal wiped by the last reboot, on a device that is
 perfectly fine.
+
+### Why `updates` stopped paying 26 seconds for a number nobody acts on
+
+Counting pending updates means asking the apt resolver to simulate a full
+`dist-upgrade`. On a desktop that is about a second. On a single-core ARMv6
+Pi it was measured at **26 s**, against well under one second for every
+other check here. Three rounds on an idle board:
+
+```text
+updates=28047ms  storage=429ms  sync=147ms  throttle=113ms  temperature=113ms  units=355ms
+```
+
+And that number decides nothing. Look at the table at the top of this page:
+`updates` warns on a reboot held back and goes critical on a stopped
+automation or an interrupted dpkg run. Pending updates on their own are
+normal — the count is context for a human, and no threshold compares
+against it.
+
+While the board is idle that is merely wasteful. During a nightly sync it
+is harmful: the simulation then competes for the only core with rclone, runs
+long enough to exceed `check_by_ssh`'s timeout, and the monitor reports
+**UNKNOWN for a device that is working perfectly**. On one real installation
+that came to **44 UNKNOWNs and 65 notifications in 28 days** — the largest
+single source of alert noise there, from the cheapest possible cause.
+
+So the count now has a deadline, and missing it is not a failure:
+
+| Variable | Default | Effect |
+|---|---|---|
+| `PENDING_TIMEOUT` | `20` | seconds the apt simulation may take |
+| `COUNT_PENDING` | `1` | `0` skips it entirely |
+| `APT_SIM_CMD` | `apt-get -s -o Debug::NoLocking=1 dist-upgrade` | the command itself; also what makes this testable |
+
+If the count arrives, nothing changes. If it does not, the check still
+answers every question it actually alarms on and says so plainly:
+
+```text
+OK - pending count unavailable: apt did not answer within 20s - a busy board, not a fault, unattended-upgrades ran 3 h ago | pending=U
+```
+
+`U` is the Nagios placeholder for a value that could not be measured, which
+is the honest answer. **On hardware where the simulation is never going to
+be cheap, switch it off** rather than letting it time out every run:
+
+```bash
+echo 'COUNT_PENDING=0' >> /etc/drive-backup/health.env
+```
+
+The check then finishes in milliseconds and still catches everything it is
+there for. That is the whole point of the split: what the check *decides*
+is read from files and costs nothing, and only the decoration was expensive.
+
+This also closed a quieter bug. The old one-liner piped a failed `apt-get`
+straight into `grep -c` and printed **`0 pending`** — "nothing to do", when
+the truth was "could not tell". A failed simulation now reports no number
+at all.
 
 ### Why `updates` looks at dpkg first
 

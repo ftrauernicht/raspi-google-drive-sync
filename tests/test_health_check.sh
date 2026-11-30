@@ -158,4 +158,88 @@ rm -f "$SLOG"
 assert_eq "$(run_sync /nonexistent/stamp /nonexistent/log | cut -d' ' -f1)" "2" \
 	"no stamp, no log and no journal is still critical"
 
+# --- pending_count: the expensive decoration must never sink the check
+#
+# Simulating a dist-upgrade took 26 s on the reference board, while every
+# other check in this file needs well under a second - and the number it
+# produces decides nothing here. Under load it used to run past
+# check_by_ssh's timeout and turn a healthy device UNKNOWN: 44 times in 28
+# days on one real installation. So the rule is that a count which cannot
+# be had in time is reported as unknown, never as a failed check and never
+# as a confident "0 pending".
+BIN=$(mktemp -d)
+trap 'rm -rf "$BIN"' EXIT
+
+cat > "$BIN/sim-three" <<'STUB'
+#!/bin/bash
+echo "Reading package lists..."
+echo "Inst libfoo [1.0] (1.1 Debian:stable [armhf])"
+echo "Conf libfoo (1.1 Debian:stable [armhf])"
+echo "Inst bar [2.0] (2.1 Debian:stable [all])"
+echo "Inst baz [3.0] (3.1 Debian:stable [all])"
+STUB
+cat > "$BIN/sim-none" <<'STUB'
+#!/bin/bash
+echo "Reading package lists..."
+echo "0 upgraded, 0 newly installed, 0 to remove and 0 not upgraded."
+STUB
+cat > "$BIN/sim-slow" <<'STUB'
+#!/bin/bash
+sleep 5
+echo "Inst too-late [1.0] (1.1 Debian:stable [all])"
+STUB
+cat > "$BIN/sim-broken" <<'STUB'
+#!/bin/bash
+echo "E: Unable to correct problems, you have held broken packages." >&2
+exit 100
+STUB
+chmod +x "$BIN"/sim-*
+
+count() {  # count <stub> [timeout] [COUNT_PENDING] -> "<exit>|<value>"
+	local out rc=0
+	out=$(
+		APT_SIM_CMD="$BIN/$1"
+		PENDING_TIMEOUT="${2:-20}"
+		COUNT_PENDING="${3:-1}"
+		pending_count
+	) || rc=$?
+	printf '%s|%s' "$rc" "$out"
+}
+
+assert_eq "$(count sim-three)" "0|3" "only 'Inst ' lines count, not Conf lines or chatter"
+assert_eq "$(count sim-none)" "0|0" "nothing to upgrade is a real zero and is reported as one"
+assert_eq "$(count sim-slow 1)" "1|" "a simulation past its deadline reports failure, not a number"
+assert_eq "$(count sim-broken)" "1|" "a failed apt reports failure instead of a confident '0 pending'"
+assert_eq "$(count sim-three 20 0)" "1|" "COUNT_PENDING=0 skips the expensive call entirely"
+
+# --- check_updates: the state must not depend on whether the count arrived.
+# Everything this check alarms on is read from files; the count is context.
+CLEANSTATUS="$BIN/dpkg-status-clean"
+printf 'Package: bash\nStatus: install ok installed\n' > "$CLEANSTATUS"
+UUSTAMP="$BIN/unattended-upgrades-stamp"
+: > "$UUSTAMP"
+
+run_updates() {  # run_updates <stub> <timeout> -> "<exit> <output>"
+	local out rc=0
+	out=$(
+		DPKG_STATUS="$CLEANSTATUS"
+		UPGRADE_STAMP="$UUSTAMP"
+		APT_SIM_CMD="$BIN/$1"
+		PENDING_TIMEOUT="$2"
+		COUNT_PENDING=1
+		check_updates
+	) || rc=$?
+	printf '%s %s' "$rc" "$out"
+}
+
+assert_eq "$(run_updates sim-three 20 | cut -d' ' -f1)" "0" \
+	"a healthy device with updates waiting is OK, because waiting is normal"
+assert_eq "$(run_updates sim-three 20 | grep -c '3 pending')" "1" "and it says how many"
+assert_eq "$(run_updates sim-slow 1 | cut -d' ' -f1)" "0" \
+	"a count that misses its deadline does not change the state"
+assert_eq "$(run_updates sim-slow 1 | grep -c 'pending=U')" "1" \
+	"the perfdata marks the value unknown rather than inventing a zero"
+assert_eq "$(run_updates sim-slow 1 | grep -c 'busy board, not a fault')" "1" \
+	"and the text blames the clock, not the device"
+
 assert_summary

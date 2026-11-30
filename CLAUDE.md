@@ -55,6 +55,16 @@ own infrastructure.
   `tests/test_sample_conditions.sh` feeds fixtures through them and stubs
   `vcgencmd`, `pgrep` and `mountpoint` through `PATH`, so the expected
   output does not depend on the machine running the tests.
+- Same for `scripts/health-check.sh` (`APT_SIM_CMD`, `COUNT_PENDING`,
+  `PENDING_TIMEOUT`, alongside the existing `DPKG_STATUS`, `UPGRADE_STAMP`,
+  `SYNC_STAMP`, `SYNC_LOG`). `APT_SIM_CMD` is the important one: it lets
+  `tests/test_health_check.sh` exercise a normal, a slow and a broken apt
+  without an apt. **Keep the pending count bounded.** It is the only
+  expensive thing this script does and the only one whose result decides
+  nothing - no threshold compares against it. Unbounded, it ran past
+  `check_by_ssh`'s timeout during nightly syncs and reported UNKNOWN for a
+  healthy device 44 times in 28 days. A count that cannot be had in time is
+  `pending=U`, never a failed check and never a confident `0 pending`.
 - **Deleting from the backup needs both conditions, always.**
   `scripts/prune-rolling-backups.sh` and the Takeout rule in
   `drive-backup.sh` are the only code here that deletes, and each deletes a
