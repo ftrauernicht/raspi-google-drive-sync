@@ -643,11 +643,47 @@ multi-day initial sync blows straight through it and triggers exactly the
 alarm the switch is supposed to avoid.
 
 **Practical fix during the initial sync:** raise Grace Time manually (up to
-365 days is allowed) for its duration, then set it back to a normal value
-(e.g. 12h) once daily incremental runs take over. A cleaner fix — detecting
+365 days is allowed) for its duration, then set it back once daily
+incremental runs take over - to a number taken from your own run durations,
+for the reason in the next section. A cleaner fix — detecting
 the very first run (empty backup target) and setting a longer Grace Time via
 the healthchecks.io API automatically, then reverting it — is a natural next
 step but not implemented yet.
+
+### Size the Grace Time for the longest *normal* run, not the first one
+
+Treating a long run as a property of the initial sync is the mistake this
+section used to make, and it survived here for months. On the device this
+was written for, a steady-state daily run takes about three hours - but
+roughly every two months a ~69 GB photo export lands in Drive, and the next
+run has to fetch all of it. One of those was measured at **27 h 18 min**:
+started 03:02, reported success at 06:21 the *following* day. In two months
+it will happen again.
+
+healthchecks.io recorded that run from the inside, and it is worth looking
+at what it cost. The check went **down twelve hours after the `/start`
+ping** - the grace time then in force - and came back up only when the run
+finished. One perfectly healthy run therefore produced **15 h 18 min of
+recorded downtime** and pulled the month to 97.87 % uptime. The two previous
+months, each of which also received an export, show the same shape: a single
+long outage and an uptime figure in the 96-97 % range, with nothing ever
+wrong on the device. An alarm that fires on the backup's busiest and most
+valuable night is worse than no alarm, because that is the night somebody
+learns to ignore it.
+
+So the worst normal run is not the first run. It is whatever a periodic bulk
+import makes it, and with `/start` the Grace Time has to cover that number
+permanently. 12 hours is wrong for any device fed this way, and it is wrong
+quietly: healthchecks.io reports "down" while the sync is working perfectly,
+which is precisely the false alarm the `/start` signal was added to prevent.
+
+Pick the Grace Time the way [`monitoring.md`](monitoring.md) picks
+`SYNC_WARN_HOURS`: from your own measured durations, with headroom, and
+re-check it when a new bulk source starts arriving. Being generous costs
+something - a device that truly dies is reported later - but an external
+`sync` check with its own threshold is the better place for a tight number,
+because it reads the age of the last success and can say so in a sentence,
+where healthchecks.io can only be up or down.
 
 ## systemd timer instead of cron
 
