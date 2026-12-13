@@ -184,7 +184,8 @@ everything reporting the Unix way — `apt-listchanges`, cron, `logrotate`,
 5. Before trusting this in production, exercise the test hooks documented
    at the top of `drive-backup.sh` (`WARN_85`, `WARN_95`,
    `EXTRA_RCLONE_FLAGS`, `STALL_MINUTES`, `STALL_CHECK_INTERVAL`,
-   `REBOOT_CMD`, `AUTO_REBOOT_ENABLED`) to safely exercise every branch —
+   `STALL_RETRIES`, `STALL_RETRY_DELAY`, `REBOOT_CMD`,
+   `AUTO_REBOOT_ENABLED`) to safely exercise every branch —
    see [`docs/architecture.md`](architecture.md) for what was actually
    tested and how.
 

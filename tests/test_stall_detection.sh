@@ -1,8 +1,15 @@
 #!/bin/bash
-# Tests the stall-detection accounting used in scripts/drive-backup.sh's
-# watchdog loop: given a sequence of observed byte/check counts, does the
-# STALLED_FOR counter correctly reset on progress and correctly accumulate
-# (and eventually trip) when NEITHER count changes?
+# Tests two things in scripts/drive-backup.sh's stall watchdog:
+#
+#   1. The stall-detection accounting: given a sequence of observed
+#      byte/check counts, does the STALLED_FOR counter correctly reset on
+#      progress and correctly accumulate (and eventually trip) when NEITHER
+#      count changes?
+#   2. What happens after a stall trips: is the run retried, failed as a
+#      dead destination drive, or failed as a dead source connection? The
+#      three need different handling and different error mails, and getting
+#      the order of the tests wrong would retry things that must not be
+#      retried.
 set -e
 cd "$(dirname "${BASH_SOURCE[0]}")"
 . ./assert.sh
@@ -82,5 +89,104 @@ assert_eq "$([ "$MAX_STALLED_SEEN" -lt "$STALL_SECONDS" ] && echo yes || echo no
 SCRIPT=../scripts/drive-backup.sh
 STATS_LINE=$(grep -n 'STATS_JSON=\$(curl' "$SCRIPT")
 assert_eq "$(echo "$STATS_LINE" | grep -c '|| true')" "1" "the /core/stats curl call in $SCRIPT falls back with '|| true' (a failed request must not kill the whole script)"
+
+# --------------------------------------------------------------------
+# Part 2: what happens after a stall trips.
+# --------------------------------------------------------------------
+# Mirrors the classification in scripts/drive-backup.sh after the watchdog
+# loop ends. Arguments are the four facts the script has at that point;
+# "retry" means the outer loop goes round again.
+classify() {  # classify <rclone_ok> <was_killed> <dest_intact> <attempt> <attempts>
+  local rclone_ok="$1" was_killed="$2" dest_intact="$3" attempt="$4" attempts="$5"
+  if [ "$rclone_ok" = yes ]; then
+    echo ok
+  elif [ "$was_killed" -ne 1 ]; then
+    echo failed
+  elif [ "$dest_intact" != yes ]; then
+    echo stalled_destination
+  elif [ "$attempt" -ge "$attempts" ]; then
+    echo stalled_source
+  else
+    echo retry
+  fi
+}
+
+assert_eq "$(classify yes 0 yes 1 2)" "ok" "a run that simply succeeds is reported as success"
+
+# Ordering guard. A non-stall failure (expired token, bad flag, no network
+# at all) must NOT be retried just because the pool happens to be healthy
+# and an attempt is left - it would fail again the same way, and the
+# second failure would delay the mail by another STALL_MINUTES.
+assert_eq "$(classify no 0 yes 1 2)" "failed" "a non-stall failure is never retried, even with the pool intact and an attempt left"
+
+# The reason this watchdog exists in the first place: a destination drive
+# that vanished mid-write. rclone would hang again immediately on the same
+# dead drive, so this must never be retried however many attempts remain.
+assert_eq "$(classify no 1 no 1 2)" "stalled_destination" "a stall with a missing pool/marker is not retried - rclone would hang again on the same dead drive"
+assert_eq "$(classify no 1 no 1 9)" "stalled_destination" "a missing pool/marker still wins over a large retry budget"
+
+# A stall with an intact pool is a source-side stall. Retry while a budget
+# remains, then report it as what it is - not as a disk problem.
+assert_eq "$(classify no 1 yes 1 2)" "retry" "a stall with an intact pool and an attempt left is retried"
+assert_eq "$(classify no 1 yes 2 2)" "stalled_source" "a stall with an intact pool and no attempt left is reported as a source-side stall"
+
+# STALL_RETRIES=0 must restore exactly the old behaviour: fail on the
+# first stall, no restart.
+assert_eq "$(classify no 1 yes 1 1)" "stalled_source" "STALL_RETRIES=0 (one attempt) fails on the first stall, as before"
+
+# The loop must terminate. Worst case - every attempt stalls with an
+# intact pool - it runs exactly SYNC_ATTEMPTS times and then stops.
+run_loop() {  # run_loop <attempts> <outcome-of-every-attempt...> -> "<attempts used>|<outcome>"
+  local attempts="$1"; shift
+  local attempt=0 outcome=
+  while [ -z "$outcome" ]; do
+    attempt=$(( attempt + 1 ))
+    [ "$attempt" -gt 50 ] && { echo "RUNAWAY|$attempt"; return; }
+    local verdict
+    verdict=$(classify "$1" 1 yes "$attempt" "$attempts")
+    [ "$#" -gt 1 ] && shift
+    [ "$verdict" = retry ] || outcome="$verdict"
+  done
+  echo "$attempt|$outcome"
+}
+
+assert_eq "$(run_loop 2 no)" "2|stalled_source" "a run where every attempt stalls uses exactly its attempt budget and then gives up"
+assert_eq "$(run_loop 1 no)" "1|stalled_source" "with no retries configured the loop makes exactly one attempt"
+assert_eq "$(run_loop 4 no)" "4|stalled_source" "a larger retry budget is honoured exactly, and the loop still terminates"
+assert_eq "$(run_loop 3 no yes)" "2|ok" "a run that stalls once and then succeeds is a success, not a failure"
+
+# --------------------------------------------------------------------
+# Static guards on the script itself. The logic above is a mirror; these
+# check that the real script still has the shape the mirror assumes.
+# --------------------------------------------------------------------
+assert_eq "$(grep -c '^destination_intact() {' "$SCRIPT")" "1" "$SCRIPT defines destination_intact()"
+assert_eq "$(grep -c 'elif ! destination_intact; then' "$SCRIPT")" "1" "the post-stall classification actually re-checks the destination"
+assert_eq "$(grep -c 'mountpoint -q "\$POOL" && \[ -f "\$DISK1_MARKER" \] && \[ -f "\$DISK2_MARKER" \]' "$SCRIPT")" "1" "destination_intact() checks the pool AND both disk markers, like the mount check in step 1"
+
+# The retry must be bounded, or a permanently stalling source would loop
+# until somebody notices - with no mail, because fail() is never reached.
+assert_eq "$(grep -c 'SYNC_ATTEMPTS=\$(( STALL_RETRIES + 1 ))' "$SCRIPT")" "1" "the attempt budget is derived from STALL_RETRIES"
+assert_eq "$(grep -c '\[ "\$SYNC_ATTEMPT" -ge "\$SYNC_ATTEMPTS" \]' "$SCRIPT")" "1" "the retry loop is bounded by the attempt budget"
+
+# Order guard: the "not a stall" test must come before the destination
+# test, so an ordinary rclone failure can never be reported as a disk
+# problem or retried.
+KILLED_LINE=$(grep -n 'elif \[ "\$WAS_KILLED_FOR_STALL" -ne 1 \]; then' "$SCRIPT" | cut -d: -f1)
+DEST_LINE=$(grep -n 'elif ! destination_intact; then' "$SCRIPT" | cut -d: -f1)
+assert_eq "$([ -n "$KILLED_LINE" ] && [ -n "$DEST_LINE" ] && [ "$KILLED_LINE" -lt "$DEST_LINE" ] && echo yes || echo no)" "yes" "the non-stall test precedes the destination test, so a plain failure is never mistaken for a disk fault"
+
+# Which mail says what. The drive-seating advice is right in the two mails
+# that really are about a missing pool - the mount check in step 1, and a
+# stall where the pool turned out to be gone - and wrong in the mail for a
+# source-side stall. Sending it there is the actual defect this change
+# fixes: a run was killed on a completely healthy pool and the mail told
+# its reader to go check that both drives were firmly seated.
+assert_eq "$(grep -c 'stalled_source)' "$SCRIPT")" "1" "a source-side stall has its own mail, separate from the disk-failure one"
+SOURCE_MAIL=$(sed -n '/^  stalled_source)/,/^    ;;/p' "$SCRIPT")
+DEST_MAIL=$(sed -n '/^  stalled_destination)/,/^    ;;/p' "$SCRIPT")
+assert_eq "$(printf '%s\n' "$SOURCE_MAIL" | grep -c 'firmly seated\|lsblk')" "0" "the source-side stall mail does not send its reader to the drive hardware"
+assert_eq "$(printf '%s\n' "$SOURCE_MAIL" | grep -c 'NOT a disk problem')" "1" "the source-side stall mail says plainly that this is not a disk problem"
+assert_eq "$(printf '%s\n' "$DEST_MAIL" | grep -c 'firmly seated')" "1" "the missing-pool stall mail does still send its reader to the drive hardware"
+
 
 assert_summary

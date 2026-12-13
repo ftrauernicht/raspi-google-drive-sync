@@ -45,6 +45,17 @@ EXTRA_RCLONE_FLAGS=${EXTRA_RCLONE_FLAGS:-}
 # destination.
 STALL_MINUTES=${STALL_MINUTES:-30}
 STALL_CHECK_INTERVAL=${STALL_CHECK_INTERVAL:-60}
+# How often rclone may be restarted after a stall before the run gives
+# up, and how long to wait before each restart. A stall is not
+# automatically fatal: `rclone copy` skips files it already has, so a
+# restart costs only the unfinished files, while failing the run costs
+# the whole night - and the next run then has two days of source files
+# to fetch, which makes the following night more likely to stall too.
+# Measured on the reference board: one stalled run left 9 GB of
+# backlog, which took 4h49m to clear. STALL_RETRIES=0 restores the old
+# fail-on-first-stall behaviour.
+STALL_RETRIES=${STALL_RETRIES:-1}
+STALL_RETRY_DELAY=${STALL_RETRY_DELAY:-30}
 
 # Automatic reboot on mount problems: after the backup drives are unplugged
 # and replugged (or lose power briefly), the pool does NOT recover on its
@@ -245,78 +256,139 @@ fi
 
 # 6. Sync (with the stall watchdog, via rclone's --rc live-stats interface)
 RC_ADDR=127.0.0.1:5572
-log "Starting rclone copy (EXTRA_RCLONE_FLAGS='$EXTRA_RCLONE_FLAGS', stall limit ${STALL_MINUTES}min)..."
-# shellcheck disable=SC2086
-rclone copy gdrive: "$DRIVE_TARGET" \
-    --transfers 2 --checkers 4 \
-    --drive-export-formats docx,xlsx,pptx \
-    --drive-acknowledge-abuse \
-    --log-file "$LOG_FILE" --log-level INFO \
-    --rc --rc-addr "$RC_ADDR" --rc-no-auth \
-    $EXTRA_RCLONE_FLAGS &
-RCLONE_PID=$!
-
 STALL_SECONDS=$(( STALL_MINUTES * 60 ))
-LAST_BYTES=-1
-LAST_CHECKS=-1
-STALLED_FOR=0
-WAS_KILLED_FOR_STALL=0
-while kill -0 "$RCLONE_PID" 2>/dev/null; do
-  sleep "$STALL_CHECK_INTERVAL"
-  # Real progress, not log-file size — a single large file only logs on
-  # completion, which would otherwise misclassify a legitimately long
-  # transfer as "stalled". Both "bytes" (data transfer) and "checks"
-  # (verifying already-present files) count as progress: on a very large
-  # library, the post-transfer verification pass alone can legitimately run
-  # longer than STALL_MINUTES without moving any new bytes. Confirmed in
-  # production: a real multi-day initial sync finished its data transfer,
-  # then got killed twice in a row (30 min apart) while it was purely
-  # verifying ~280k already-copied files - a false positive from watching
-  # bytes alone.
-  # "|| true" here is not optional: a failed curl call (e.g. exit 7,
-  # "couldn't connect") would otherwise kill this ENTIRE script instantly
-  # and silently under `set -e` - no error mail, no log line. Happened in
-  # production: a real run finished 2.5h of verification work and then
-  # simply vanished, because this exact line was missing its "|| true"
-  # when the checks-tracking feature above was first added.
-  STATS_JSON=$(curl -s -m 5 -X POST -d '{}' "http://$RC_ADDR/core/stats" 2>/dev/null || true)
-  CURRENT_BYTES=$(echo "$STATS_JSON" | grep -o '"bytes": *[0-9]*' | head -1 | grep -o '[0-9]*' || true)
-  CURRENT_CHECKS=$(echo "$STATS_JSON" | grep -o '"checks": *[0-9]*' | head -1 | grep -o '[0-9]*' || true)
-  CURRENT_BYTES=${CURRENT_BYTES:-$LAST_BYTES}
-  CURRENT_CHECKS=${CURRENT_CHECKS:-$LAST_CHECKS}
-  if [ "$CURRENT_BYTES" = "$LAST_BYTES" ] && [ "$CURRENT_CHECKS" = "$LAST_CHECKS" ]; then
-    STALLED_FOR=$(( STALLED_FOR + STALL_CHECK_INTERVAL ))
+SYNC_ATTEMPTS=$(( STALL_RETRIES + 1 ))
+
+# destination_intact -> true while the pool and both disk markers are
+# still there. It is the same test as the mount check in step 1, asked
+# again after a stall, because the two things that cause a stall need
+# opposite handling and used to share one code path and one mail:
+#
+#   - A destination drive that disappeared mid-write. rclone hangs
+#     indefinitely and would hang again at once, so a restart is pure
+#     waste and the mail must send a human to the hardware.
+#   - A source connection that died. The pool is fine, and rclone
+#     usually gets going again on a restart.
+#
+# Telling them apart matters as much for the mail as for the retry. On
+# the reference installation a run was killed by this watchdog while
+# the pool was entirely healthy, and the mail told its reader to check
+# that both drives were firmly seated - advice aimed at the wrong half
+# of the system, which is worse than no advice, because it sends
+# somebody to the cupboard with a torch while the fault is upstream.
+destination_intact() {
+  mountpoint -q "$POOL" && [ -f "$DISK1_MARKER" ] && [ -f "$DISK2_MARKER" ]
+}
+
+SYNC_ATTEMPT=0
+SYNC_OUTCOME=
+while [ -z "$SYNC_OUTCOME" ]; do
+  SYNC_ATTEMPT=$(( SYNC_ATTEMPT + 1 ))
+  log "Starting rclone copy (attempt $SYNC_ATTEMPT of $SYNC_ATTEMPTS, EXTRA_RCLONE_FLAGS='$EXTRA_RCLONE_FLAGS', stall limit ${STALL_MINUTES}min)..."
+  # shellcheck disable=SC2086
+  rclone copy gdrive: "$DRIVE_TARGET" \
+      --transfers 2 --checkers 4 \
+      --drive-export-formats docx,xlsx,pptx \
+      --drive-acknowledge-abuse \
+      --log-file "$LOG_FILE" --log-level INFO \
+      --rc --rc-addr "$RC_ADDR" --rc-no-auth \
+      $EXTRA_RCLONE_FLAGS &
+  RCLONE_PID=$!
+
+  LAST_BYTES=-1
+  LAST_CHECKS=-1
+  STALLED_FOR=0
+  WAS_KILLED_FOR_STALL=0
+  while kill -0 "$RCLONE_PID" 2>/dev/null; do
+    sleep "$STALL_CHECK_INTERVAL"
+    # Real progress, not log-file size — a single large file only logs on
+    # completion, which would otherwise misclassify a legitimately long
+    # transfer as "stalled". Both "bytes" (data transfer) and "checks"
+    # (verifying already-present files) count as progress: on a very large
+    # library, the post-transfer verification pass alone can legitimately run
+    # longer than STALL_MINUTES without moving any new bytes. Confirmed in
+    # production: a real multi-day initial sync finished its data transfer,
+    # then got killed twice in a row (30 min apart) while it was purely
+    # verifying ~280k already-copied files - a false positive from watching
+    # bytes alone.
+    # "|| true" here is not optional: a failed curl call (e.g. exit 7,
+    # "couldn't connect") would otherwise kill this ENTIRE script instantly
+    # and silently under `set -e` - no error mail, no log line. Happened in
+    # production: a real run finished 2.5h of verification work and then
+    # simply vanished, because this exact line was missing its "|| true"
+    # when the checks-tracking feature above was first added.
+    STATS_JSON=$(curl -s -m 5 -X POST -d '{}' "http://$RC_ADDR/core/stats" 2>/dev/null || true)
+    CURRENT_BYTES=$(echo "$STATS_JSON" | grep -o '"bytes": *[0-9]*' | head -1 | grep -o '[0-9]*' || true)
+    CURRENT_CHECKS=$(echo "$STATS_JSON" | grep -o '"checks": *[0-9]*' | head -1 | grep -o '[0-9]*' || true)
+    CURRENT_BYTES=${CURRENT_BYTES:-$LAST_BYTES}
+    CURRENT_CHECKS=${CURRENT_CHECKS:-$LAST_CHECKS}
+    if [ "$CURRENT_BYTES" = "$LAST_BYTES" ] && [ "$CURRENT_CHECKS" = "$LAST_CHECKS" ]; then
+      STALLED_FOR=$(( STALLED_FOR + STALL_CHECK_INTERVAL ))
+    else
+      STALLED_FOR=0
+    fi
+    LAST_BYTES="$CURRENT_BYTES"
+    LAST_CHECKS="$CURRENT_CHECKS"
+    if [ "$STALLED_FOR" -ge "$STALL_SECONDS" ]; then
+      log "WARNING: rclone has shown neither byte nor check progress for ${STALL_MINUTES} minutes - killing PID $RCLONE_PID"
+      kill -9 "$RCLONE_PID" 2>/dev/null || true
+      WAS_KILLED_FOR_STALL=1
+      break
+    fi
+  done
+
+  # Classify, then act. Only a stall with an intact destination and an
+  # attempt left is retried; every other outcome leaves the loop at
+  # once. The order matters: a non-stall failure - a dead token, say -
+  # must never be retried just because the pool happens to be healthy.
+  if wait "$RCLONE_PID"; then
+    SYNC_OUTCOME=ok
+  elif [ "$WAS_KILLED_FOR_STALL" -ne 1 ]; then
+    SYNC_OUTCOME=failed
+  elif ! destination_intact; then
+    SYNC_OUTCOME=stalled_destination
+  elif [ "$SYNC_ATTEMPT" -ge "$SYNC_ATTEMPTS" ]; then
+    SYNC_OUTCOME=stalled_source
   else
-    STALLED_FOR=0
-  fi
-  LAST_BYTES="$CURRENT_BYTES"
-  LAST_CHECKS="$CURRENT_CHECKS"
-  if [ "$STALLED_FOR" -ge "$STALL_SECONDS" ]; then
-    log "WARNING: rclone has shown neither byte nor check progress for ${STALL_MINUTES} minutes - killing PID $RCLONE_PID"
-    kill -9 "$RCLONE_PID" 2>/dev/null || true
-    WAS_KILLED_FOR_STALL=1
-    break
+    log "Pool and both markers still present after the stall, so this is not a disk failure - restarting rclone in ${STALL_RETRY_DELAY}s (files already copied are skipped)"
+    sleep "$STALL_RETRY_DELAY"
   fi
 done
 
-if wait "$RCLONE_PID"; then
-  log "Sync successful"
-elif [ "$WAS_KILLED_FOR_STALL" -eq 1 ]; then
-  fail "rclone sync got stuck (no progress for ${STALL_MINUTES} min.)" "The Google Drive sync showed no progress for ${STALL_MINUTES} minutes and was aborted - typically because a backup drive failed mid-write. How to fix this:
+case "$SYNC_OUTCOME" in
+  ok)
+    log "Sync successful"
+    ;;
+  stalled_destination)
+    fail "rclone sync got stuck and the pool is gone (no progress for ${STALL_MINUTES} min.)" "The Google Drive sync showed no progress for ${STALL_MINUTES} minutes, and a re-check immediately after the stall found the pool or a drive marker missing - so a backup drive very probably failed mid-write. No restart was attempted, because rclone would hang again on the same dead drive. How to fix this:
 1. Check the log excerpt: $LOG_FILE
 2. Check that both drives are still firmly seated in the dock and powered.
 3. Log in via SSH and run 'lsblk' - both drives must show up.
 4. If a drive got a new device name (e.g. sdc instead of sdb): rebooting reliably fixes this.
 
 $STATUS_BLOCK"
-else
-  fail "rclone sync failed" "The Google Drive sync failed. How to fix this:
+    ;;
+  stalled_source)
+    fail "rclone sync stalled on the source side ($SYNC_ATTEMPTS attempt(s), no progress for ${STALL_MINUTES} min. each)" "The Google Drive sync stopped making progress $SYNC_ATTEMPTS time(s) in a row and was aborted after ${STALL_MINUTES} minutes each time.
+
+After every stall the pool and both drive markers were re-checked and were present, so this is NOT a disk problem - the transfer itself stopped delivering data. The usual cause is the connection to the source. Note that a trickle of a few hundred bytes per second is enough to keep rclone's own --timeout from firing, which is why only this watchdog notices it.
+
+How to fix this:
+1. Check the log excerpt: $LOG_FILE
+2. Check the device's internet connection, and whether something else on the same line was transferring at the same time.
+3. Nothing needs re-copying by hand: files already in the pool are skipped, so the next run only fetches what is missing.
+
+$STATUS_BLOCK"
+    ;;
+  *)
+    fail "rclone sync failed" "The Google Drive sync failed. How to fix this:
 1. Check the log excerpt: $LOG_FILE
 2. If it mentions 'invalid_grant' or 'token expired': re-authorize rclone's Google access (see docs/setup-guide.md).
 3. Check the device's internet connection.
 
 $STATUS_BLOCK"
-fi
+    ;;
+esac
 
 # 7. Takeout cleanup rule (one of the two deliberate exceptions to "never
 # delete" — without it, a full photo-library export every 2 months would
