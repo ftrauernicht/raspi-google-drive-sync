@@ -552,6 +552,69 @@ substitution needs the same defensive pattern as its neighbors — "add one
 line, forget the safety net on it" is an easy way to make a watchdog fix
 introduce a worse, fully silent failure mode.
 
+### A stall is not automatically a dead disk — and the mail used to say it was
+
+The watchdog above was built for one specific failure, a destination drive
+disappearing mid-write, so for a long time it had one error mail, and that
+mail told its reader to check that both drives were firmly seated in the
+dock.
+
+Then it killed a run on a device whose pool was completely healthy. What
+had actually happened: two ~3 GB files were being fetched over a connection
+that fell from ~110 KiB/s each to 8 KiB/s and then to a trickle of 170-350
+B/s, all inside two minutes. Pool mounted, both drives present, both marker
+files present, SoC at 42 °C, no throttling, the Ethernet link never flapped
+— and an error mail that sent its reader to the cupboard with a torch.
+
+Two things came out of that run.
+
+**A trickle defeats every timeout except this one.** rclone's own
+`--timeout` is an *idle* timeout: it fires when a connection delivers
+nothing at all. A connection delivering 170 bytes a second is not idle, so
+`--timeout` never fired and rclone sat on two transfers stuck at 16 % for
+half an hour. This watchdog measures *throughput* rather than liveness,
+which makes it the only thing in the stack that can see a trickle. That is
+a better reason for it to exist than the one it was built for.
+
+**Killing the run was the expensive half of the response.** `rclone copy`
+skips files it already has, so a stall only ever costs the unfinished
+files — but only if something retries. Failing the whole run costs the
+night, and the cost compounds: the source kept producing ~3 GB a day, so
+the next night had two days of files to fetch. On the reference board that
+backlog was 9 GB and took **4 h 49 min** to clear, against a normal run of
+just under three hours — a longer run, on a line that had just proved it
+could go bad, because of a 30-minute stall.
+
+So the watchdog now asks a second question before it decides. After killing
+rclone it re-runs the step-1 mount check (`destination_intact()`: pool
+mounted, both disk markers present) and branches on the answer:
+
+| after the kill | what it means | what happens |
+|---|---|---|
+| rclone exited non-zero without being killed | not a stall at all (dead token, bad flag) | fail at once, generic mail — **never** retried |
+| pool or a marker missing | a drive died mid-write | fail at once, "go look at the drives" mail; no retry, because rclone would hang again on the same dead drive |
+| pool intact, attempts left | the source stopped delivering | restart rclone inside the same run after `STALL_RETRY_DELAY` |
+| pool intact, no attempts left | the source is still not delivering | fail with a mail that says so, and says it is *not* a disk problem |
+
+The order of those tests is load-bearing and is pinned by a test: the
+"not a stall at all" case has to be decided before the pool is consulted,
+or an expired OAuth token on a healthy pool would be retried — failing
+again the same way and delaying its mail by another `STALL_MINUTES` for
+nothing.
+
+`STALL_RETRIES` (default 1) bounds the retry. It has to be bounded: a
+source that never recovers would otherwise keep the loop going for ever and
+never reach `fail()`, which means no mail — the same fully-silent failure
+mode as the missing `|| true` above, arrived at from a different direction.
+`STALL_RETRIES=0` restores the old fail-on-first-stall behaviour exactly.
+
+The general lesson is about the mail, not the retry. A watchdog that can
+be tripped by two different faults should find out which one it is looking
+at before it writes to a human, because advice aimed at the wrong half of
+the system is worse than no advice: it costs the reader a trip to the
+hardware and teaches them that the next mail from this device is probably
+wrong too.
+
 ## Deploying a script update while a run might be in progress
 
 Updating `drive-backup.sh` looks harmless — copy the new version over the

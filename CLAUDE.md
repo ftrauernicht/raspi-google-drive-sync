@@ -29,10 +29,11 @@ own infrastructure.
   folder names or personal details.
 - When changing `scripts/drive-backup.sh`, preserve the test hooks
   (`WARN_85`, `WARN_95`, `EXTRA_RCLONE_FLAGS`, `STALL_MINUTES`,
-  `STALL_CHECK_INTERVAL`, `REBOOT_CMD`, `AUTO_REBOOT_ENABLED`) — they're
-  what makes every failure branch safely testable against real hardware
-  without triggering a multi-day sync or real mail spam. Don't remove or
-  bypass them "for simplicity".
+  `STALL_CHECK_INTERVAL`, `STALL_RETRIES`, `STALL_RETRY_DELAY`,
+  `REBOOT_CMD`, `AUTO_REBOOT_ENABLED`) — they're what makes every failure
+  branch safely testable against real hardware without triggering a
+  multi-day sync or real mail spam. Don't remove or bypass them "for
+  simplicity".
 - Same for `scripts/dpkg-repair.sh` (`APT_CHECK_CMD`,
   `DPKG_CONFIGURE_CMD`, `COOLDOWN_HOURS`, `NOTIFY_COOLDOWN_HOURS`,
   `POSTPONE_MAX_HOURS`, `CMD_TIMEOUT`, `POOL`, `STATE_DIR`, `LOG_DIR`,
@@ -65,6 +66,16 @@ own infrastructure.
   `check_by_ssh`'s timeout during nightly syncs and reported UNKNOWN for a
   healthy device 44 times in 28 days. A count that cannot be had in time is
   `pending=U`, never a failed check and never a confident `0 pending`.
+- **A stall is not automatically a dead disk.** After the watchdog kills
+  rclone, `drive-backup.sh` re-checks the pool and both disk markers and
+  branches on the answer: a missing pool fails the run at once with the
+  "go look at the drives" mail, an intact pool restarts rclone inside the
+  same run. Keep both halves, keep them in that order, and keep the
+  retry bounded by `STALL_RETRIES` — an unbounded retry would loop
+  forever on a permanently dead source and never reach `fail()`, i.e.
+  never send any mail at all. `tests/test_stall_detection.sh` covers the
+  whole decision table; see `docs/architecture.md` for the run this came
+  from.
 - **Deleting from the backup needs both conditions, always.**
   `scripts/prune-rolling-backups.sh` and the Takeout rule in
   `drive-backup.sh` are the only code here that deletes, and each deletes a
